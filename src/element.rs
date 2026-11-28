@@ -9,9 +9,9 @@ use std::rc::Weak;
 use cef::{ImplBrowserHost as _, MouseButtonType, MouseEvent};
 use gpui::{
     App, Bounds, DispatchPhase, Element, ElementId, ElementInputHandler, Entity, FocusHandle,
-    GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId, IntoElement, LayoutId,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection, Pixels,
-    ScrollDelta, ScrollEvent, Style, Window, WindowId, fill, point, px, relative, size,
+    GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId, LayoutId, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection, Pixels, ScrollDelta,
+    ScrollEvent, Style, Window, WindowId, fill, point, px, relative, size,
 };
 
 use crate::browser::{self, Geometry, Page, PageRef};
@@ -219,13 +219,6 @@ impl HoleBackground {
     }
 }
 
-impl IntoElement for HoleBackground {
-    type Element = Self;
-    fn into_element(self) -> Self {
-        self
-    }
-}
-
 impl Element for HoleBackground {
     type RequestLayoutState = ();
     type PrepaintState = ();
@@ -349,13 +342,6 @@ pub(crate) struct WebViewElement {
 impl WebViewElement {
     pub fn new(view: Entity<WebView>, page: PageRef, focus: FocusHandle) -> Self {
         Self { view, page, focus }
-    }
-}
-
-impl IntoElement for WebViewElement {
-    type Element = Self;
-    fn into_element(self) -> Self {
-        self
     }
 }
 
