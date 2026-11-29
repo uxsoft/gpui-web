@@ -40,7 +40,7 @@ pub fn stop_reading_display() -> Option<String> {
 
 #[cfg(target_os = "linux")]
 #[cfg_attr(not(feature = "cef"), allow(unused_imports))]
-pub(crate) use wayland::{Reader, register};
+pub(crate) use wayland::{Reader, display_released, register};
 
 #[cfg(target_os = "linux")]
 mod wayland {
@@ -60,6 +60,18 @@ mod wayland {
 
     /// The readers of GPUI's connection, for [`stop_all`].
     static READERS: Mutex<Vec<Reader>> = Mutex::new(Vec::new());
+
+    /// The app quit: GPUI frees its `wl_display` next, if it hasn't yet.
+    static RELEASED: AtomicBool = AtomicBool::new(false);
+
+    /// GPUI's `wl_display` may be gone: the app quit, or the main thread
+    /// is unwinding from a panic, which drops GPUI's windows (and their
+    /// connection) before what else the app holds. Requests on it then
+    /// touch freed memory, so presenters dropped now leak their objects.
+    #[cfg_attr(not(feature = "cef"), allow(dead_code))]
+    pub(crate) fn display_released() -> bool {
+        RELEASED.load(Ordering::SeqCst) || std::thread::panicking()
+    }
 
     pub(super) fn keep_reading(window: &Window) {
         static STARTED: OnceLock<()> = OnceLock::new();
@@ -85,6 +97,7 @@ mod wayland {
     }
 
     pub(super) fn stop_all() -> Option<String> {
+        RELEASED.store(true, Ordering::SeqCst);
         let readers = std::mem::take(&mut *READERS.lock().unwrap_or_else(|e| e.into_inner()));
         for reader in &readers {
             reader.stop.store(true, Ordering::SeqCst);

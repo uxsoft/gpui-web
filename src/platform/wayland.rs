@@ -1096,7 +1096,10 @@ impl PoolBuffer {
     }
 
     fn free(self, blitter: &Blitter) {
-        self.buffer.destroy();
+        if !crate::display::display_released() {
+            self.buffer.destroy();
+        }
+        // EGL runs on GBM, not on the wl_display: these are freed either way.
         blitter.free_target(self.target);
         unsafe { (blitter.gbm.bo_destroy)(self.bo) };
     }
@@ -1675,6 +1678,10 @@ impl Drop for WaylandPresenter {
                 }
                 blitter.release();
             }
+        }
+        // GPUI's display may be gone: its objects leak with it.
+        if crate::display::display_released() {
+            return;
         }
         if let Some(f) = self.fractional.take() {
             f.destroy();
