@@ -393,7 +393,7 @@ mod linux {
                     error: None,
                 })
             })
-            .unwrap();
+            .detach_and_log_err(cx);
         });
     }
 }

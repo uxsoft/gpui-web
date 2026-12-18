@@ -63,7 +63,7 @@ pub use types::{
 #[cfg(feature = "cef")]
 pub use webview::WebView;
 
-/// The Chromium version pages run in, e.g. `154.0.8037.98`.
+/// The Chromium version pages run in, e.g. `158.0.8127.108`.
 #[cfg(feature = "cef")]
 pub fn chromium_version() -> &'static str {
     let full = std::str::from_utf8(cef::sys::CEF_VERSION)

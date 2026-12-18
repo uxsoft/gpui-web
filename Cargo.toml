@@ -28,12 +28,12 @@ tracing = "0.1"
 # Pinned: the presenters rely on GPUI behavior that is not API (Wayland
 # surface alpha, the topmost DirectComposition target). Re-run the spikes in
 # examples/ before bumping.
-gpui = { package = "gpui-pre", version = "=0.3.14" }
-gpui-fast = { package = "gpui-fast", version = "=0.1.19", features = ["windows-manifest-provided-by-host"], optional = true }
+gpui = { package = "gpui-pre", version = "=0.3.16" }
+gpui-fast = { package = "gpui-fast", version = "=0.1.23", optional = true }
 raw-window-handle = { version = "0.6", features = ["std"] }
 async-channel = "2"
-# One CEF (Chromium 154) on every platform. No sandbox in v1 (see README).
-cef = { version = "=154.5.0", default-features = false, features = ["build-util"], optional = true }
+# One CEF (Chromium 158) on every platform. No sandbox in v1 (see README).
+cef = { version = "=158.1.1", default-features = false, features = ["build-util"], optional = true }
 # GPUI's image types, for the software presenter.
 image = { version = "0.25", default-features = false, features = ["png"], optional = true }
 
@@ -45,8 +45,8 @@ wayland-client = "0.31"
 wayland-backend = { version = "0.3", features = ["client_system", "dlopen"] }
 wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
 khronos-egl = { version = "6", features = ["dynamic"] }
-glow = "0.17"
-libloading = "0.8"
+glow = "0.18"
+libloading = "0.9"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation = "0.10"
@@ -67,7 +67,8 @@ windows = { version = "0.62", features = [
 ] }
 
 [dev-dependencies]
-gpui-kit = "0.11"
+# The examples build on gpui-fast, as apps that use this branch do.
+gpui-kit = { version = "1", default-features = false, features = ["gpui-fast", "component", "assets", "x11"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
@@ -76,10 +77,16 @@ wayland-server = "0.31"
 # The examples drive the real browser.
 [[example]]
 name = "browser"
-required-features = ["cef"]
+required-features = ["cef", "gpui-fast"]
 [[example]]
 name = "bench"
-required-features = ["cef"]
+required-features = ["cef", "gpui-fast"]
+[[example]]
+name = "spike_wayland_hole"
+required-features = ["gpui-fast"]
+[[example]]
+name = "spike_windows_hole"
+required-features = ["gpui-fast"]
 [[example]]
 name = "spike_cef_devtools"
 required-features = ["cef"]

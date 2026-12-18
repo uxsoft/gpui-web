@@ -254,56 +254,56 @@ fn main() {
             ..Default::default()
         };
         let start = start.clone();
-        let (window, _) = gpui_kit::open_window(options, cx, move |window, cx| {
+        let opened = gpui_kit::open_window(options, cx, move |window, cx| {
             cx.new(|cx| Browser::new(start, window, cx))
-        })
-        .expect("open window");
-        // gpui-component's root paints the theme background over the whole
-        // window; the HoleBackground paints it instead, around the page.
-        if let Some(root) = window.downcast::<gpui_kit::base::Root>() {
-            root.update(cx, |root, _, _| {
-                root.style().background = Some(gpui_kit::transparent_black().into());
-            })
-            .ok();
-        }
-        if let Some((x, y)) = click_arg() {
-            cx.spawn(async move |cx| {
-                cx.background_executor().timer(Duration::from_secs(5)).await;
-                window
-                    .update(cx, |_, window, cx| {
-                        let position = point(px(x), px(y));
-                        window.dispatch_event(
-                            PlatformInput::MouseMove(MouseMoveEvent {
+        });
+        let click = click_arg();
+        cx.spawn(async move |cx| {
+            let (window, _) = opened.await.expect("open window");
+            // gpui-component's root paints the theme background over the whole
+            // window; the HoleBackground paints it instead, around the page.
+            if let Some(root) = window.downcast::<gpui_kit::base::Root>() {
+                root.update(cx, |root, _, _| {
+                    root.style().background = Some(gpui_kit::transparent_black().into());
+                })
+                .ok();
+            }
+            let Some((x, y)) = click else { return };
+            cx.background_executor().timer(Duration::from_secs(5)).await;
+            window
+                .update(cx, |_, window, cx| {
+                    let position = point(px(x), px(y));
+                    window.dispatch_event(
+                        PlatformInput::MouseMove(MouseMoveEvent {
+                            position,
+                            pressed_button: None,
+                            modifiers: Modifiers::default(),
+                        }),
+                        cx,
+                    );
+                    for down in [true, false] {
+                        let event = if down {
+                            PlatformInput::MouseDown(MouseDownEvent {
+                                button: MouseButton::Left,
                                 position,
-                                pressed_button: None,
                                 modifiers: Modifiers::default(),
-                            }),
-                            cx,
-                        );
-                        for down in [true, false] {
-                            let event = if down {
-                                PlatformInput::MouseDown(MouseDownEvent {
-                                    button: MouseButton::Left,
-                                    position,
-                                    modifiers: Modifiers::default(),
-                                    click_count: 1,
-                                    first_mouse: false,
-                                })
-                            } else {
-                                PlatformInput::MouseUp(MouseUpEvent {
-                                    button: MouseButton::Left,
-                                    position,
-                                    modifiers: Modifiers::default(),
-                                    click_count: 1,
-                                })
-                            };
-                            window.dispatch_event(event, cx);
-                        }
-                    })
-                    .ok();
-            })
-            .detach();
-        }
+                                click_count: 1,
+                                first_mouse: false,
+                            })
+                        } else {
+                            PlatformInput::MouseUp(MouseUpEvent {
+                                button: MouseButton::Left,
+                                position,
+                                modifiers: Modifiers::default(),
+                                click_count: 1,
+                            })
+                        };
+                        window.dispatch_event(event, cx);
+                    }
+                })
+                .ok();
+        })
+        .detach();
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();

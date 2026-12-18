@@ -76,7 +76,7 @@ fn main() {
             let web = cx.new(|cx| WebView::new(&profile, PAGE, cx));
             cx.new(|_| Bench { web })
         })
-        .unwrap();
+        .detach_and_log_err(cx);
         cx.spawn(async move |cx| {
             cx.background_executor()
                 .timer(Duration::from_secs(seconds))

@@ -26,7 +26,7 @@ gpui_web = { git = "https://github.com/uxsoft/gpui-web" }
 
 ## Features
 
-- `cef` (default): the browser engine. Building it downloads CEF 154 (or uses
+- `cef` (default): the browser engine. Building it downloads CEF 158 (or uses
   the distribution in `CEF_PATH`) and compiles its C++ wrapper, which needs
   CMake and Ninja.
 - Without `cef` (`default-features = false`), the crate builds offline, with

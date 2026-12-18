@@ -652,6 +652,15 @@ impl WebViewElement {
                 let (dx, dy) = match event.delta {
                     ScrollDelta::Pixels(delta) => (f32::from(delta.x), f32::from(delta.y)),
                     ScrollDelta::Lines(delta) => (delta.x * 40., delta.y * 40.),
+                    // gpui-fast's page steps, in viewport widths and heights.
+                    #[cfg(feature = "gpui-fast")]
+                    ScrollDelta::Pages(delta) => {
+                        let size = hitbox.bounds.size;
+                        (
+                            delta.x * f32::from(size.width),
+                            delta.y * f32::from(size.height),
+                        )
+                    }
                 };
                 view.update(cx, |view, _| {
                     let host = view.page.borrow().host();
