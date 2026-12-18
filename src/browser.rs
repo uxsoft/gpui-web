@@ -14,8 +14,8 @@ use std::mem::ManuallyDrop;
 use std::ops::Deref;
 use std::path::PathBuf;
 use std::rc::{Rc, Weak};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::ThreadId;
 
 use cef::*;
@@ -309,9 +309,11 @@ pub(crate) struct Page {
     /// then an automated page's navigation waits, in `deferred_url`.
     pub automation_acknowledged: bool,
     /// Whether Chromium has taken Google Chrome's client hints
-    /// ([`crate::chrome`]): until then the page's GET navigations wait, in
-    /// `deferred_url`.
+    /// ([`crate::chrome`]).
     pub user_agent_acknowledged: bool,
+    /// The referrer of the navigation held in `deferred_url`, which its
+    /// restart sends again; shared with the IO thread.
+    pub restart_referrer: Arc<Mutex<Option<Referrer>>>,
     pub deferred_url: Option<String>,
 }
 
@@ -354,6 +356,7 @@ impl Page {
             automated: false,
             automation_acknowledged: false,
             user_agent_acknowledged: false,
+            restart_referrer: Arc::default(),
             deferred_url: None,
         }
     }
@@ -539,7 +542,7 @@ fn client(page: &PageRef) -> Client {
         WebDisplay::new(page.clone()),
         WebLoad::new(page.clone()),
         WebLifeSpan::new(page.clone()),
-        WebRequest::new(page.clone()),
+        WebRequest::new(page.clone(), page.borrow().restart_referrer.clone()),
         WebContextMenu::new(page.clone()),
         WebJsDialog::new(page.clone()),
         WebDialog::new(page.clone()),
@@ -962,7 +965,7 @@ fn after_created(page: &PageRef, browser: Browser) {
             update_page(page, move |p| p.registrations.push(registration));
         }
         host.send_dev_tools_message(Some(TARGET_INFO_REQUEST.as_bytes()));
-        send_user_agent_override(page, &host);
+        send_user_agent_override(&host);
         if with_page(page, |p| p.automated).unwrap_or_default() {
             send_automation_override(page, &host, true);
         }
@@ -1131,12 +1134,12 @@ pub(crate) fn send_automation_override(page: &PageRef, host: &BrowserHost, autom
 }
 
 /// Gives the page Google Chrome's client hints ([`crate::chrome`]) through
-/// its own DevTools session, for as long as the page lasts. Its answer lets
-/// held navigations go: see [`WebRequest`].
+/// its own DevTools session, for as long as the page lasts. Its answer, from
+/// the page's renderer, lets held navigations go: see [`holds_navigation`]
+/// and [`Referrer`].
 const USER_AGENT_ID: i32 = 3;
 
-fn send_user_agent_override(page: &PageRef, host: &BrowserHost) {
-    with_page(page, |p| p.user_agent_acknowledged = false);
+fn send_user_agent_override(host: &BrowserHost) {
     let message = serde_json::json!({
         "id": USER_AGENT_ID,
         "method": "Emulation.setUserAgentOverride",
@@ -1148,11 +1151,37 @@ fn send_user_agent_override(page: &PageRef, host: &BrowserHost) {
 }
 
 /// Whether a main-frame navigation must wait for overrides Chromium has not
-/// taken yet. A held navigation starts over as a GET of its URL, so others
-/// (form posts) wait only for what would tell a person's page is automated.
+/// taken yet: a page's first navigations, and an automated page's until its
+/// override is taken. A held navigation starts over as a GET of its URL,
+/// from the same referrer ([`Referrer`]), so others (form posts) wait only
+/// for what would tell a person's page is automated.
+///
+/// Chromium takes the client hints from the page's renderer, which a new
+/// page's first navigation brings about: one paused before the network
+/// instead would never see its renderer answer.
 fn holds_navigation(p: &Page, get: bool) -> bool {
     let automation_pending = p.automated && !p.automation_acknowledged;
     automation_pending || (get && !p.user_agent_acknowledged)
+}
+
+/// Where a held navigation came from, which its restart sends again: a
+/// popup's opener, which sign-in providers check.
+pub(crate) struct Referrer {
+    /// The navigation's URL.
+    url: String,
+    referrer: String,
+    policy: ReferrerPolicy,
+}
+
+/// The referrer to restore on a restarted navigation to `url`, taken from
+/// `restart`, if it is that navigation's.
+fn take_referrer(restart: &Mutex<Option<Referrer>>, url: &str) -> Option<(String, ReferrerPolicy)> {
+    let mut restart = restart.lock().unwrap_or_else(|e| e.into_inner());
+    if restart.as_ref().is_some_and(|r| r.url == url) {
+        restart.take().map(|r| (r.referrer, r.policy))
+    } else {
+        None
+    }
 }
 
 wrap_dev_tools_message_observer! {
@@ -1218,17 +1247,42 @@ fn target_id_of(result: &str) -> Option<String> {
     Some(value.pointer("/targetInfo/targetId")?.as_str()?.to_string())
 }
 
+wrap_resource_request_handler! {
+    struct WebResourceRequest {
+        restart_referrer: Arc<Mutex<Option<Referrer>>>,
+    }
+
+    impl ResourceRequestHandler {
+        // IO thread: see [`Referrer`].
+        fn on_before_resource_load(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            request: Option<&mut Request>,
+            _callback: Option<&mut Callback>,
+        ) -> ReturnValue {
+            if let Some(request) = request
+                && let Some((referrer, policy)) =
+                    take_referrer(&self.restart_referrer, &userfree(&request.url()))
+            {
+                request.set_referrer(Some(&referrer.as_str().into()), policy);
+            }
+            ReturnValue::CONTINUE
+        }
+    }
+}
+
 wrap_request_handler! {
     struct WebRequest {
         page: PageRef,
+        restart_referrer: Arc<Mutex<Option<Referrer>>>,
     }
 
     impl RequestHandler {
         // A page's documents show Google Chrome's client hints, and an
         // automated page's say so, from their first request and script on:
         // navigations wait until Chromium has taken the overrides
-        // ([`holds_navigation`]). One held this way starts over as a plain
-        // GET of its URL.
+        // ([`holds_navigation`]).
         fn on_before_browse(
             &self,
             _browser: Option<&mut Browser>,
@@ -1243,14 +1297,44 @@ wrap_request_handler! {
             }
             let url = userfree(&request.url());
             let get = userfree(&request.method()).eq_ignore_ascii_case("GET");
+            let referrer = userfree(&request.referrer_url());
+            let policy = request.referrer_policy();
             with_page(&self.page, |p| {
                 if !holds_navigation(p, get) {
                     return 0;
                 }
+                *p.restart_referrer.lock().unwrap_or_else(|e| e.into_inner()) =
+                    (!referrer.is_empty()).then(|| Referrer {
+                        url: url.clone(),
+                        referrer,
+                        policy,
+                    });
                 p.deferred_url = Some(url);
                 1
             })
             .unwrap_or(0)
+        }
+
+        // Called on the IO thread: a restarted navigation gets its
+        // referrer back ([`Referrer`]).
+        fn resource_request_handler(
+            &self,
+            _browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            request: Option<&mut Request>,
+            is_navigation: ::std::os::raw::c_int,
+            _is_download: ::std::os::raw::c_int,
+            _request_initiator: Option<&CefString>,
+            _disable_default_handling: Option<&mut ::std::os::raw::c_int>,
+        ) -> Option<ResourceRequestHandler> {
+            if is_navigation == 0 || frame.is_none_or(|f| f.is_main() == 0) {
+                return None;
+            }
+            let url = userfree(&request?.url());
+            let restart = self.restart_referrer.lock().unwrap_or_else(|e| e.into_inner());
+            restart.as_ref().is_some_and(|r| r.url == url).then(|| {
+                WebResourceRequest::new(self.restart_referrer.clone())
+            })
         }
 
         fn on_render_process_terminated(
@@ -1702,7 +1786,7 @@ mod tests {
     }
 
     #[test]
-    fn only_get_navigations_wait_for_chromes_client_hints() {
+    fn first_navigations_wait_for_chromes_client_hints() {
         let mut p = Page::new(Profile::default_profile());
         assert!(holds_navigation(&p, true));
         assert!(!holds_navigation(&p, false));
@@ -1713,6 +1797,25 @@ mod tests {
         assert!(holds_navigation(&p, false));
         p.automation_acknowledged = true;
         assert!(!holds_navigation(&p, true));
+    }
+
+    #[test]
+    fn restarts_keep_their_referrer() {
+        let restart = Mutex::new(Some(Referrer {
+            url: "https://idp.example/authorize".into(),
+            referrer: "https://app.example/".into(),
+            policy: ReferrerPolicy::default(),
+        }));
+        assert_eq!(take_referrer(&restart, "https://other.example/"), None);
+        assert_eq!(
+            take_referrer(&restart, "https://idp.example/authorize").map(|(r, _)| r),
+            Some("https://app.example/".to_string())
+        );
+        // Once only.
+        assert_eq!(
+            take_referrer(&restart, "https://idp.example/authorize"),
+            None
+        );
     }
 
     #[test]
