@@ -139,10 +139,87 @@ impl Geometry {
         ((x * k).round() as i32, (y * k).round() as i32)
     }
 
+    /// `bounds` (logical pixels) in view units.
+    pub fn view_rect(&self, bounds: gpui::Bounds<gpui::Pixels>) -> Rect {
+        let (x, y) = self.view_point(f32::from(bounds.origin.x), f32::from(bounds.origin.y));
+        let (width, height) =
+            self.view_point(f32::from(bounds.size.width), f32::from(bounds.size.height));
+        Rect {
+            x,
+            y,
+            width: width.max(1),
+            height: height.max(1),
+        }
+    }
+
     /// Logical pixels relative to the page of a point in view coordinates.
     pub fn logical_point(self, x: i32, y: i32) -> (f32, f32) {
         let k = if self.device_rect { self.scale } else { 1. };
         (x as f32 / k, y as f32 / k)
+    }
+}
+
+/// GPUI's Wayland display bounds are the output's device pixels over its
+/// integer scale, which compositors round up from a fractional one: in
+/// logical pixels at the output's fractional `scale` they are
+/// `ceil(scale) / scale` times larger.
+pub(crate) fn wayland_display_bounds(
+    bounds: gpui::Bounds<gpui::Pixels>,
+    scale: f32,
+) -> gpui::Bounds<gpui::Pixels> {
+    if scale <= 0. || scale.fract() == 0. {
+        return bounds;
+    }
+    let k = scale.ceil() / scale;
+    gpui::Bounds {
+        origin: gpui::point(bounds.origin.x * k, bounds.origin.y * k),
+        size: gpui::size(bounds.size.width * k, bounds.size.height * k),
+    }
+}
+
+/// Where the page is among the screen's things, in logical pixels and the
+/// platform's global coordinates: what pages see as `screen`, `outerWidth`
+/// and `screenX`. Without it a page's screen would be its own view, as
+/// headless browsers' are, and bot checks turn such browsers away.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Surroundings {
+    /// The display the window is on.
+    pub display: gpui::Bounds<gpui::Pixels>,
+    /// The display less its panels, docks and taskbars.
+    pub work_area: gpui::Bounds<gpui::Pixels>,
+    /// The window.
+    pub window: gpui::Bounds<gpui::Pixels>,
+    /// The page's origin in the window.
+    pub origin: gpui::Point<gpui::Pixels>,
+}
+
+impl Surroundings {
+    /// The screen and its available part, in `geometry`'s view units.
+    pub fn screen_rects(&self, geometry: &Geometry) -> (Rect, Rect) {
+        let (display, work_area) = (
+            geometry.view_rect(self.display),
+            geometry.view_rect(self.work_area),
+        );
+        // The available part lies inside the screen.
+        let available = Rect {
+            x: work_area.x.max(display.x),
+            y: work_area.y.max(display.y),
+            width: work_area.width.min(display.width).max(1),
+            height: work_area.height.min(display.height).max(1),
+        };
+        (display, available)
+    }
+
+    /// The window, in `geometry`'s view units: `outerWidth` and `screenX`.
+    pub fn window_rect(&self, geometry: &Geometry) -> Rect {
+        geometry.view_rect(self.window)
+    }
+
+    /// Screen coordinates of a point in view coordinates.
+    pub fn screen_point(&self, geometry: &Geometry, x: i32, y: i32) -> (i32, i32) {
+        let window = self.window_rect(geometry);
+        let (dx, dy) = geometry.view_point(f32::from(self.origin.x), f32::from(self.origin.y));
+        (window.x + dx + x, window.y + dy + y)
     }
 }
 
@@ -188,6 +265,8 @@ pub(crate) struct Page {
     pub browser: Option<Browser>,
     pub profile: Profile,
     pub geometry: Geometry,
+    /// Where the page is on screen, once it has been painted.
+    pub surroundings: Option<Surroundings>,
     pub presenter: Option<Box<dyn Presenter>>,
     pub url: String,
     pub title: String,
@@ -229,6 +308,10 @@ pub(crate) struct Page {
     /// Whether Chromium has taken the last automation override sent: until
     /// then an automated page's navigation waits, in `deferred_url`.
     pub automation_acknowledged: bool,
+    /// Whether Chromium has taken Google Chrome's client hints
+    /// ([`crate::chrome`]): until then the page's GET navigations wait, in
+    /// `deferred_url`.
+    pub user_agent_acknowledged: bool,
     pub deferred_url: Option<String>,
 }
 
@@ -243,6 +326,7 @@ impl Page {
                 scale: 1.,
                 device_rect: crate::platform::device_rect_default(),
             },
+            surroundings: None,
             presenter: None,
             url: String::new(),
             title: String::new(),
@@ -269,6 +353,7 @@ impl Page {
             frame_rate: 60,
             automated: false,
             automation_acknowledged: false,
+            user_agent_acknowledged: false,
             deferred_url: None,
         }
     }
@@ -608,15 +693,62 @@ wrap_render_handler! {
             *rect = Rect { x: 0, y: 0, width, height };
         }
 
+        fn root_screen_rect(&self, _browser: Option<&mut Browser>, rect: Option<&mut Rect>) -> ::std::os::raw::c_int {
+            let Some(rect) = rect else { return 0 };
+            // Until the page is painted, the window is the view, as it was.
+            let Some(window) = with_page(&self.page, |p| match p.surroundings {
+                Some(s) => s.window_rect(&p.geometry),
+                None => {
+                    let (width, height) = p.geometry.view_size();
+                    Rect { x: 0, y: 0, width, height }
+                }
+            }) else {
+                return 0;
+            };
+            *rect = window;
+            1
+        }
+
+        fn screen_point(
+            &self,
+            _browser: Option<&mut Browser>,
+            view_x: ::std::os::raw::c_int,
+            view_y: ::std::os::raw::c_int,
+            screen_x: Option<&mut ::std::os::raw::c_int>,
+            screen_y: Option<&mut ::std::os::raw::c_int>,
+        ) -> ::std::os::raw::c_int {
+            let (Some(screen_x), Some(screen_y)) = (screen_x, screen_y) else { return 0 };
+            let Some((x, y)) = with_page(&self.page, |p| {
+                p.surroundings.map(|s| s.screen_point(&p.geometry, view_x, view_y))
+            })
+            .flatten() else {
+                return 0;
+            };
+            *screen_x = x;
+            *screen_y = y;
+            1
+        }
+
         fn screen_info(&self, _browser: Option<&mut Browser>, info: Option<&mut ScreenInfo>) -> ::std::os::raw::c_int {
             let Some(info) = info else { return 0 };
-            let Some(geometry) = with_page(&self.page, |p| p.geometry) else { return 0 };
-            let (width, height) = geometry.view_size();
+            let Some((geometry, surroundings)) = with_page(&self.page, |p| (p.geometry, p.surroundings)) else {
+                return 0;
+            };
             info.device_scale_factor = geometry.device_scale_factor();
             info.depth = 24;
             info.depth_per_component = 8;
-            info.rect = Rect { x: 0, y: 0, width, height };
-            info.available_rect = info.rect.clone();
+            match surroundings {
+                Some(surroundings) => {
+                    let (rect, available) = surroundings.screen_rects(&geometry);
+                    info.rect = rect;
+                    info.available_rect = available;
+                }
+                None => {
+                    let (width, height) = geometry.view_size();
+                    info.rect = Rect { x: 0, y: 0, width, height };
+                    info.available_rect = info.rect.clone();
+                }
+            }
             1
         }
 
@@ -830,6 +962,7 @@ fn after_created(page: &PageRef, browser: Browser) {
             update_page(page, move |p| p.registrations.push(registration));
         }
         host.send_dev_tools_message(Some(TARGET_INFO_REQUEST.as_bytes()));
+        send_user_agent_override(page, &host);
         if with_page(page, |p| p.automated).unwrap_or_default() {
             send_automation_override(page, &host, true);
         }
@@ -906,8 +1039,11 @@ wrap_life_span_handler! {
                     disposition(target_disposition),
                     user_gesture != 0,
                 ));
-                if let Some(geometry) = with_page(&self.page, |p| p.geometry) {
+                if let Some((geometry, surroundings)) =
+                    with_page(&self.page, |p| (p.geometry, p.surroundings))
+                {
                     p.geometry = geometry;
+                    p.surroundings = surroundings;
                 }
                 // What an automated page opens is automated too.
                 p.automated = with_page(&self.page, |p| p.automated).unwrap_or_default();
@@ -994,6 +1130,31 @@ pub(crate) fn send_automation_override(page: &PageRef, host: &BrowserHost, autom
     runtime::schedule_pump(0);
 }
 
+/// Gives the page Google Chrome's client hints ([`crate::chrome`]) through
+/// its own DevTools session, for as long as the page lasts. Its answer lets
+/// held navigations go: see [`WebRequest`].
+const USER_AGENT_ID: i32 = 3;
+
+fn send_user_agent_override(page: &PageRef, host: &BrowserHost) {
+    with_page(page, |p| p.user_agent_acknowledged = false);
+    let message = serde_json::json!({
+        "id": USER_AGENT_ID,
+        "method": "Emulation.setUserAgentOverride",
+        "params": crate::chrome::user_agent_override(),
+    })
+    .to_string();
+    host.send_dev_tools_message(Some(message.as_bytes()));
+    runtime::schedule_pump(0);
+}
+
+/// Whether a main-frame navigation must wait for overrides Chromium has not
+/// taken yet. A held navigation starts over as a GET of its URL, so others
+/// (form posts) wait only for what would tell a person's page is automated.
+fn holds_navigation(p: &Page, get: bool) -> bool {
+    let automation_pending = p.automated && !p.automation_acknowledged;
+    automation_pending || (get && !p.user_agent_acknowledged)
+}
+
 wrap_dev_tools_message_observer! {
     struct WebDevTools {
         page: PageRef,
@@ -1007,9 +1168,22 @@ wrap_dev_tools_message_observer! {
             success: ::std::os::raw::c_int,
             result: Option<&[u8]>,
         ) {
-            if message_id == AUTOMATION_ID {
+            if message_id == AUTOMATION_ID || message_id == USER_AGENT_ID {
+                if success == 0 {
+                    tracing::warn!(
+                        "gpui_web: override {message_id} failed: {}",
+                        String::from_utf8_lossy(result.unwrap_or_default())
+                    );
+                }
                 let held = with_page(&self.page, |p| {
-                    p.automation_acknowledged = true;
+                    if message_id == AUTOMATION_ID {
+                        p.automation_acknowledged = true;
+                    } else {
+                        p.user_agent_acknowledged = true;
+                    }
+                    if holds_navigation(p, true) {
+                        return None;
+                    }
                     p.deferred_url.take().zip(p.browser.clone())
                 })
                 .flatten();
@@ -1050,9 +1224,11 @@ wrap_request_handler! {
     }
 
     impl RequestHandler {
-        // An automated page's documents say so from their first script on:
-        // its navigations wait until Chromium has taken the override. One
-        // held this way starts over as a plain GET of its URL.
+        // A page's documents show Google Chrome's client hints, and an
+        // automated page's say so, from their first request and script on:
+        // navigations wait until Chromium has taken the overrides
+        // ([`holds_navigation`]). One held this way starts over as a plain
+        // GET of its URL.
         fn on_before_browse(
             &self,
             _browser: Option<&mut Browser>,
@@ -1066,8 +1242,9 @@ wrap_request_handler! {
                 return 0;
             }
             let url = userfree(&request.url());
+            let get = userfree(&request.method()).eq_ignore_ascii_case("GET");
             with_page(&self.page, |p| {
-                if !p.automated || p.automation_acknowledged {
+                if !holds_navigation(p, get) {
                     return 0;
                 }
                 p.deferred_url = Some(url);
@@ -1472,6 +1649,70 @@ mod tests {
         assert_eq!(n.view_size(), (800, 600));
         assert_eq!(n.device_scale_factor(), 1.5);
         assert_eq!(n.zoom_level(), 0.);
+    }
+
+    #[test]
+    fn pages_see_the_real_screen_and_window() {
+        use gpui::{bounds, point, px, size};
+        let s = Surroundings {
+            display: bounds(point(px(0.), px(0.)), size(px(2560.), px(1440.))),
+            work_area: bounds(point(px(0.), px(32.)), size(px(2560.), px(1408.))),
+            window: bounds(point(px(100.), px(50.)), size(px(1600.), px(1000.))),
+            origin: point(px(400.), px(60.)),
+        };
+        let g = Geometry {
+            width: 800.,
+            height: 600.,
+            scale: 1.5,
+            device_rect: true,
+        };
+        let r = |r: &Rect| (r.x, r.y, r.width, r.height);
+        // Device pixels at scale 1, as the view is.
+        let (screen, available) = s.screen_rects(&g);
+        assert_eq!(r(&screen), (0, 0, 3840, 2160));
+        assert_eq!(r(&available), (0, 48, 3840, 2112));
+        let window = s.window_rect(&g);
+        assert_eq!(r(&window), (150, 75, 2400, 1500));
+        let (view_w, view_h) = g.view_size();
+        assert!(screen.width >= window.width && window.width > view_w);
+        assert!(screen.height >= window.height && window.height > view_h);
+        assert_eq!(s.screen_point(&g, 10, 20), (150 + 600 + 10, 75 + 90 + 20));
+
+        let n = Geometry {
+            device_rect: false,
+            ..g
+        };
+        let (screen, available) = s.screen_rects(&n);
+        assert_eq!(r(&screen), (0, 0, 2560, 1440));
+        assert_eq!(r(&available), (0, 32, 2560, 1408));
+        assert_eq!(r(&s.window_rect(&n)), (100, 50, 1600, 1000));
+        assert_eq!(s.screen_point(&n, 10, 20), (100 + 400 + 10, 50 + 60 + 20));
+    }
+
+    #[test]
+    fn wayland_displays_are_logical_at_fractional_scales() {
+        use gpui::{bounds, point, px, size};
+        // A 2560×1600 panel at 150%: wl_output scale 2.
+        let gpui_says = bounds(point(px(0.), px(0.)), size(px(1280.), px(800.)));
+        let logical = wayland_display_bounds(gpui_says, 1.5);
+        assert!((f32::from(logical.size.width) - 2560. / 1.5).abs() < 0.01);
+        assert!((f32::from(logical.size.height) - 1600. / 1.5).abs() < 0.01);
+        assert_eq!(wayland_display_bounds(gpui_says, 2.), gpui_says);
+        assert_eq!(wayland_display_bounds(gpui_says, 1.), gpui_says);
+    }
+
+    #[test]
+    fn only_get_navigations_wait_for_chromes_client_hints() {
+        let mut p = Page::new(Profile::default_profile());
+        assert!(holds_navigation(&p, true));
+        assert!(!holds_navigation(&p, false));
+        p.user_agent_acknowledged = true;
+        assert!(!holds_navigation(&p, true));
+        // An automated page's every navigation waits for its override.
+        p.automated = true;
+        assert!(holds_navigation(&p, false));
+        p.automation_acknowledged = true;
+        assert!(!holds_navigation(&p, true));
     }
 
     #[test]

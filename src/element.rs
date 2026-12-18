@@ -14,7 +14,7 @@ use gpui::{
     ScrollEvent, Style, Window, WindowId, fill, point, px, relative, size,
 };
 
-use crate::browser::{self, Geometry, Page, PageRef};
+use crate::browser::{self, Geometry, Page, PageRef, Surroundings};
 use crate::platform::{self, Placement};
 use crate::runtime;
 use crate::webview::WebView;
@@ -449,7 +449,7 @@ impl Element for WebViewElement {
     ) {
         let placement = prepainted.placement;
         // Size and scale first, so CEF renders for where the page is.
-        let (host, resized, rescaled, zoom, rate, bind, cursor) = {
+        let (host, resized, rescaled, zoom, rate, bind, cursor, moved) = {
             let mut page = self.page.borrow_mut();
             let scale = page
                 .presenter
@@ -465,6 +465,26 @@ impl Element for WebViewElement {
             let old = std::mem::replace(&mut page.geometry, geometry);
             let resized = old.view_size() != geometry.view_size();
             let rescaled = old.scale != geometry.scale;
+            let surroundings = window.display(cx).map(|display| {
+                let (mut screen, mut work_area) = (display.bounds(), display.visible_bounds());
+                if on_wayland(window) {
+                    // The presenter's scale, the output's own: GPUI may
+                    // draw at a rounded one.
+                    screen = browser::wayland_display_bounds(screen, scale);
+                    work_area = browser::wayland_display_bounds(work_area, scale);
+                }
+                Surroundings {
+                    display: screen,
+                    work_area,
+                    window: window.bounds(),
+                    origin: placement.bounds.origin,
+                }
+            });
+            // The page's origin is asked for when needed; the screen and the
+            // window, which pages see, are told of.
+            let old_surroundings = std::mem::replace(&mut page.surroundings, surroundings);
+            let moved = old_surroundings.map(|s| (s.display, s.work_area, s.window))
+                != surroundings.map(|s| (s.display, s.work_area, s.window));
             let rate = page
                 .presenter
                 .as_ref()
@@ -481,6 +501,7 @@ impl Element for WebViewElement {
                 rate_changed.then_some(rate),
                 browser,
                 page.cursor,
+                moved,
             )
         };
         with_presenter(&self.page, |presenter| {
@@ -490,8 +511,10 @@ impl Element for WebViewElement {
             if resized {
                 host.was_resized();
             }
-            if rescaled {
+            if rescaled || moved {
                 host.notify_screen_info_changed();
+            }
+            if rescaled {
                 browser::apply_zoom(host, zoom);
             }
             // Back from off screen, or a new display.
@@ -710,6 +733,15 @@ fn mouse_button(button: MouseButton) -> MouseButtonType {
         MouseButton::Right => B::MBT_RIGHT,
         _ => B::MBT_LEFT,
     })
+}
+
+/// Whether `window` is a Wayland window.
+fn on_wayland(window: &Window) -> bool {
+    use raw_window_handle::{HasDisplayHandle as _, RawDisplayHandle};
+    matches!(
+        window.display_handle().map(|h| h.as_raw()),
+        Ok(RawDisplayHandle::Wayland(_))
+    )
 }
 
 #[cfg(test)]

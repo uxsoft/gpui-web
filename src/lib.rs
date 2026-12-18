@@ -26,6 +26,8 @@ extern crate gpui_fast as gpui;
 
 #[cfg(feature = "cef")]
 mod browser;
+#[cfg(feature = "cef")]
+mod chrome;
 mod devtools;
 mod display;
 #[cfg(feature = "cef")]
