@@ -34,6 +34,8 @@ mod display;
 mod element;
 #[cfg(feature = "cef")]
 mod input;
+#[cfg(all(feature = "cef", target_os = "linux", target_env = "gnu"))]
+mod mallinfo_shim;
 #[cfg(feature = "cef")]
 mod platform;
 #[cfg(feature = "cef")]

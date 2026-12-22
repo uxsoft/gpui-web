@@ -165,6 +165,13 @@ pub(crate) fn schedule_pump(delay_ms: i64) {
 /// when the first window opens.
 pub fn init(options: RuntimeOptions, cx: &mut App) {
     INIT_AT.set(Instant::now()).ok();
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    if !crate::mallinfo_shim::verify() {
+        tracing::error!(
+            "the executable doesn't export gpui_web's mallinfo, so Chromium's memory dumps will crash \
+             the app once its heap passes 2 GiB: link it with -Wl,--export-dynamic-symbol=mallinfo"
+        );
+    }
     let (tx, rx) = async_channel::unbounded::<i64>();
     if PUMP.set(tx).is_err() {
         tracing::warn!("gpui_web::init called twice");

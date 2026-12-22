@@ -36,6 +36,14 @@ gpui_web = { git = "https://github.com/uxsoft/gpui-web" }
 - `dox`: type-checks the CEF code without CEF's binaries (`cargo check` on any
   platform; the result does not link).
 
+On Linux, link the app's executable with
+`-Wl,--export-dynamic-symbol=mallinfo` (in its build script:
+`cargo:rustc-link-arg-bins=-Wl,--export-dynamic-symbol=mallinfo`). Chromium
+reads the heap's size with glibc's `mallinfo`, whose `int` fields wrap past
+2 GiB and fail a check that ends the app; gpui-web's own `mallinfo` saturates
+instead, but replaces glibc's only when the executable exports it. `init`
+logs an error when it doesn't.
+
 Chromium runs without its sandbox. See
 [docs/webview-spikes.md](docs/webview-spikes.md) for what each platform path
 relies on.
